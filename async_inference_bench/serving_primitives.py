@@ -134,7 +134,16 @@ class AsyncMicroBatcher(Generic[T, R]):
 
     async def submit(self, item: T) -> R:
         """Enqueue one item and await its individual batched result."""
-        raise NotImplementedError("TODO (Challenge 1): enqueue item + await Future")
+        if self._closed:
+            raise RuntimeError("Cannot submit to a closed AsyncMicroBatcher")
+        if self._worker_task is None or self._worker_task.done():
+            raise RuntimeError("AsyncMicroBatcher is not running; call await start() first")
+
+        future: asyncio.Future[R] = asyncio.get_running_loop().create_future()
+        # No `await` between the _closed check and put_nowait(): guaranteed atomic
+        # in single-threaded asyncio, so an item can never land after close()'s None sentinel.
+        self._queue.put_nowait(_PendingItem(item=item, future=future))
+        return await future
 
     async def close(self) -> None:
         """Gracefully drain/stop the background worker."""
