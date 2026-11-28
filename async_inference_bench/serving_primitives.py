@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, Self, TypeVar
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -146,8 +146,36 @@ class AsyncMicroBatcher(Generic[T, R]):
         return await future
 
     async def close(self) -> None:
-        """Gracefully drain/stop the background worker."""
-        raise NotImplementedError("TODO (Challenge 1): stop background worker cleanly")
+        """Stop accepting new items, flush queued batches, and wait for worker exit (idempotent)."""
+        already_closed = self._closed
+        self._closed = True
+
+        worker = self._worker_task
+        if worker is None:
+            return
+
+        if not already_closed and not worker.done():
+            # Zero `await` between `_closed = True` and `put_nowait(None)`:
+            # guarantees no submit() can enqueue an item after the shutdown sentinel.
+            self._queue.put_nowait(None)
+
+        try:
+            await worker
+        finally:
+            if self._worker_task is worker:
+                self._worker_task = None
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        await self.close()
 
 
 # ---------------------------------------------------------------------------
