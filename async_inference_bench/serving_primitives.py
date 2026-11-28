@@ -56,7 +56,7 @@ class AsyncMicroBatcher(Generic[T, R]):
         self._batch_fn = batch_fn
         self._max_batch_size = max_batch_size
         self._max_wait_s = max_wait_ms / 1000.0
-        self._queue: asyncio.Queue[_PendingItem[T, R]] = asyncio.Queue()
+        self._queue: asyncio.Queue[_PendingItem[T, R] | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
         self._closed: bool = False
 
@@ -73,7 +73,64 @@ class AsyncMicroBatcher(Generic[T, R]):
 
     async def _run_loop(self) -> None:
         """Background loop that forms batches and dispatches them to _batch_fn."""
-        raise NotImplementedError("TODO: collect up to max_batch_size or max_wait_s and dispatch")
+        loop = asyncio.get_running_loop()
+
+        while True:
+            first = await self._queue.get()
+            if first is None:
+                # Idle shutdown: close() signaled no more items will arrive.
+                break
+            if first.future.done():
+                # Caller already cancelled/timed out while sitting in queue.
+                continue
+
+            batch: list[_PendingItem[T, R]] = [first]
+            shutting_down = False
+            deadline = loop.time() + self._max_wait_s
+
+            # Single monotonic timer for the whole batch window (Python 3.11+).
+            try:
+                async with asyncio.timeout_at(deadline):
+                    while len(batch) < self._max_batch_size:
+                        try:
+                            # Fast-path drain without scheduling an await/timer tick.
+                            next_item = self._queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            next_item = await self._queue.get()
+
+                        if next_item is None:
+                            shutting_down = True
+                            break
+                        if not next_item.future.done():
+                            batch.append(next_item)
+            except TimeoutError:
+                pass
+
+            await self._dispatch_batch(batch)
+            if shutting_down:
+                break
+
+    async def _dispatch_batch(self, batch: list[_PendingItem[T, R]]) -> None:
+        """Execute _batch_fn for active items and resolve each caller's Future."""
+        active = [pending for pending in batch if not pending.future.done()]
+        if not active:
+            return
+
+        try:
+            results = await self._batch_fn([pending.item for pending in active])
+            if len(results) != len(active):
+                raise RuntimeError(
+                    f"batch_fn returned {len(results)} results for {len(active)} items"
+                )
+        except Exception as exc:
+            for pending in active:
+                if not pending.future.done():
+                    pending.future.set_exception(exc)
+            return
+
+        for pending, result in zip(active, results, strict=True):
+            if not pending.future.done():
+                pending.future.set_result(result)
 
     async def submit(self, item: T) -> R:
         """Enqueue one item and await its individual batched result."""
